@@ -414,7 +414,11 @@ do_action('wpdmpp_order_details_after_subscription', $order);
 </div>
 
 <?php // ── Payment CTA ── ?>
-<?php if (!$is_completed) :
+<?php if (!$is_completed && $order->hasPendingPayment()) : // PayPal holds a payment: no second one ?>
+    <div class="wpdmpp-od__cta">
+        <div class="wpdmpp-od__cta-text"><?php echo esc_html(\WPDMPP\Payment\Gateways\PayPalGateway::pendingMessage()); ?></div>
+    </div>
+<?php elseif (!$is_completed) :
     $purl = home_url('/?pay_now=' . $order_id);
     $homeurl = home_url('/');
 

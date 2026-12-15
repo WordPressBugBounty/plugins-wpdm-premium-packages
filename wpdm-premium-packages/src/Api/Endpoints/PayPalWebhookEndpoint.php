@@ -71,6 +71,15 @@ class PayPalWebhookEndpoint {
             case 'CHECKOUT.ORDER.APPROVED':
                 return $this->handleOrderApproved($payload);
 
+            case 'PAYMENT.CAPTURE.COMPLETED':
+            case 'PAYMENT.CAPTURE.DECLINED':
+            case 'PAYMENT.CAPTURE.DENIED':
+                // Verified above. Always acknowledged: a capture we can't match is
+                // not going to match on PayPal's retries either.
+                $gateway = \WPDMPP\Payment\PaymentService::instance()->getGateway('paypal');
+                $result = $gateway && method_exists($gateway, 'handleCaptureEvent') ? $gateway->handleCaptureEvent($payload) : [];
+                return new \WP_REST_Response(['received' => true, 'message' => $result['message'] ?? ''], 200);
+
             default:
                 $this->log('Unhandled webhook event', ['event_type' => $eventType]);
                 return new \WP_REST_Response(['received' => true], 200);

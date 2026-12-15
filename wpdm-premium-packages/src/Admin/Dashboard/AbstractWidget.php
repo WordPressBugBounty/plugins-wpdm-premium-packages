@@ -38,13 +38,6 @@ abstract class AbstractWidget implements WidgetInterface
     protected int $cacheDuration = 1800;
 
     /**
-     * Required capability to view widget
-     *
-     * @var string
-     */
-    protected string $capability = WPDMPP_ADMIN_CAP;
-
-    /**
      * Get the widget ID
      *
      * @return string
@@ -97,11 +90,15 @@ abstract class AbstractWidget implements WidgetInterface
     /**
      * Check if user can view widget
      *
+     * Store widgets show revenue and customer orders, so only administrators
+     * (and network super admins) see them, even on sites that lower
+     * WPDMPP_ADMIN_CAP to let staff manage orders.
+     *
      * @return bool
      */
     public function userCanView(): bool
     {
-        return current_user_can($this->capability);
+        return current_user_can('administrator');
     }
 
     /**

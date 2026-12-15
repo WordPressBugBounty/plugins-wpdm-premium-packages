@@ -513,6 +513,10 @@ class PaymentService {
         if ($corder->isCompleted()) {
             wp_die(esc_html__('This order is already paid.', 'wpdm-premium-packages'));
         }
+        // A gateway already holds a payment for it: a second one would charge twice
+        if ($corder->hasPendingPayment()) {
+            wp_die(esc_html(\WPDMPP\Payment\Gateways\PayPalGateway::pendingMessage()));
+        }
 
         wpdmpp_empty_cart();
 

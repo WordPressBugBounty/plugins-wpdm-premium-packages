@@ -32,6 +32,14 @@ class Order implements \Countable, \IteratorAggregate {
     public const PAYMENT_FAILED = 'Failed';
     public const PAYMENT_REFUNDED = 'Refunded';
     public const PAYMENT_PENDING = 'Pending';
+    // The payment_status column is an ENUM without 'Failed': a refused payment is stored as Cancelled
+    public const PAYMENT_CANCELLED = 'Cancelled';
+
+    /**
+     * Order meta holding the gateway that took a payment it has not cleared yet
+     * (a PayPal eCheck, a payment under review). Empty or absent otherwise.
+     */
+    public const META_PENDING_PAYMENT = 'pending_payment';
 
     /**
      * Database ID
@@ -801,6 +809,14 @@ class Order implements \Countable, \IteratorAggregate {
 
     public function isPending(): bool {
         return $this->orderStatus === self::STATUS_PENDING;
+    }
+
+    /**
+     * A gateway holds the buyer's money for this order but has not cleared it.
+     * Paying the order again would charge the buyer twice.
+     */
+    public function hasPendingPayment(): bool {
+        return (string) $this->getMeta(self::META_PENDING_PAYMENT, '') !== '';
     }
 
     public function isPaymentCompleted(): bool {

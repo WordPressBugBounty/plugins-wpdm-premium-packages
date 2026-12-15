@@ -93,6 +93,11 @@ class CheckoutEndpoint {
             return RestApi::error(__('This order is not awaiting payment.', 'wpdm-premium-packages'), 409);
         }
 
+        // PayPal already holds a payment for it: a second one would charge twice
+        if ($order->hasPendingPayment()) {
+            return RestApi::error(PayPalGateway::pendingMessage(), 409);
+        }
+
         return $order;
     }
 
@@ -791,40 +796,45 @@ class CheckoutEndpoint {
             return RestApi::error(__('Invalid PayPal order.', 'wpdm-premium-packages'), 400);
         }
 
+        $done = [
+            'order_id' => $order_id,
+            'redirect_url' => \wpdmpp_orders_page('id=' . $order_id),
+        ];
+
+        // Already settled (a repeated request): never take a second payment
+        if ($order->isCompleted()) {
+            return RestApi::success($done + ['transaction_id' => $order->getTransactionId()], __('Payment completed successfully!', 'wpdm-premium-packages'));
+        }
+        if ($order->hasPendingPayment()) {
+            return RestApi::success($done + ['payment_pending' => true], PayPalGateway::pendingMessage());
+        }
+        if (!$order->canBeCompleted()) {
+            return RestApi::error(__('This order is not awaiting payment.', 'wpdm-premium-packages'), 409);
+        }
+
         try {
-            $paypal = new PayPalGateway();
-            $capture_result = $paypal->captureOrder($paypal_order_id);
-
-            if (isset($capture_result['status']) && $capture_result['status'] === 'COMPLETED') {
-                // Get capture ID
-                $capture_id = '';
-                if (isset($capture_result['purchase_units'][0]['payments']['captures'][0]['id'])) {
-                    $capture_id = $capture_result['purchase_units'][0]['payments']['captures'][0]['id'];
-                }
-
-                // Set transaction ID and complete the order
-                $orderService->updateOrder(['trans_id' => $capture_id], $order_id);
-                $orderService->completeOrder($order_id, true, 'PayPal');
-
-                // Clear the cart
-                WPDMPP()->cart->clear();
-
-                return RestApi::success([
-                    'order_id' => $order_id,
-                    'transaction_id' => $capture_id,
-                    'redirect_url' => \wpdmpp_orders_page('id=' . $order_id),
-                ], __('Payment completed successfully!', 'wpdm-premium-packages'));
-            }
-
-            return RestApi::error(
-                __('Payment could not be completed. Please try again.', 'wpdm-premium-packages'),
-                400,
-                ['status' => $capture_result['status'] ?? 'UNKNOWN']
-            );
-
+            // Decides from the capture's own status, and reads the order back from
+            // PayPal when the capture reply is lost
+            $settled = (new PayPalGateway())->captureForOrder($order_id, $paypal_order_id);
         } catch (\Exception $e) {
             return RestApi::error($e->getMessage(), 500);
         }
+
+        if ($settled['result'] === 'completed' || $settled['result'] === 'pending') {
+            WPDMPP()->cart->clear();
+            $done['transaction_id'] = $settled['capture_id'];
+
+            return $settled['result'] === 'completed'
+                ? RestApi::success($done, __('Payment completed successfully!', 'wpdm-premium-packages'))
+                : RestApi::success($done + ['payment_pending' => true], PayPalGateway::pendingMessage());
+        }
+
+        $codes = ['declined' => 402, 'mismatch' => 409, 'unconfirmed' => 502];
+        return RestApi::error(
+            PayPalGateway::settleErrorMessage($settled),
+            $codes[$settled['result']] ?? 400,
+            ['status' => $settled['capture_status'] !== '' ? $settled['capture_status'] : 'UNKNOWN']
+        );
     }
 
     /**

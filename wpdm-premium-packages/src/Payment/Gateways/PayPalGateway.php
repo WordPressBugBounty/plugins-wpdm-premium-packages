@@ -11,6 +11,7 @@
 namespace WPDMPP\Payment\Gateways;
 
 use WPDMPP\Payment\AbstractGateway;
+use WPDMPP\Order\Order;
 use WPDMPP\Order\OrderService;
 use WPDMPP\Order\GuestOrderAccess;
 use WPDMPP\Cart\CartService;
@@ -59,6 +60,25 @@ class PayPalGateway extends AbstractGateway {
      */
     private const API_LIVE = 'api-m.paypal.com';
     private const API_SANDBOX = 'api-m.sandbox.paypal.com';
+
+    /**
+     * Events the webhook subscribes to. A capture that was held (eCheck, review)
+     * settles later through the PAYMENT.CAPTURE.* events; PayPal lists DECLINED for
+     * Payments v2 and DENIED for v1, so both are taken as a refusal.
+     */
+    private const WEBHOOK_EVENTS = [
+        'PAYMENT.SALE.COMPLETED',
+        'BILLING.SUBSCRIPTION.CANCELLED',
+        'BILLING.SUBSCRIPTION.SUSPENDED',
+        'BILLING.SUBSCRIPTION.UPDATED',
+        'BILLING.SUBSCRIPTION.EXPIRED',
+        'CHECKOUT.ORDER.APPROVED',
+        'PAYMENT.CAPTURE.COMPLETED',
+        'PAYMENT.CAPTURE.DECLINED',
+        'PAYMENT.CAPTURE.DENIED',
+    ];
+
+    private const CAPTURE_REFUSED_EVENTS = ['PAYMENT.CAPTURE.DECLINED', 'PAYMENT.CAPTURE.DENIED'];
 
     /**
      * Human-readable reason for the most recent PayPal API failure, surfaced to
@@ -329,6 +349,9 @@ class PayPalGateway extends AbstractGateway {
         $webhookStatus = $webhook && isset($webhook->id)
             ? sprintf('%s WebHook is active (ID: %s)', \WPDMPP\UI\Icons::get('check-double', 14), esc_html($webhook->id))
             : \WPDMPP\UI\Icons::get('arrow-left', 14) . ' Save PayPal API info, then click the button to create webhook';
+        if ($webhook && isset($webhook->id) && $this->webhookMissingEvents() !== []) {
+            $webhookStatus = \WPDMPP\UI\Icons::get('arrow-left', 14) . ' ' . esc_html__('Click the button to update the webhook, so payments PayPal holds for clearing complete or cancel on their own', 'wpdm-premium-packages');
+        }
 
         $nonce = wp_create_nonce('wpdmpp_paypal_create_webhook');
         $ajaxUrl = esc_url(admin_url('admin-ajax.php'));
@@ -420,14 +443,9 @@ class PayPalGateway extends AbstractGateway {
             ],
             'body' => wp_json_encode([
                 'url'         => $webhookUrl,
-                'event_types' => [
-                    ['name' => 'PAYMENT.SALE.COMPLETED'],
-                    ['name' => 'BILLING.SUBSCRIPTION.CANCELLED'],
-                    ['name' => 'BILLING.SUBSCRIPTION.SUSPENDED'],
-                    ['name' => 'BILLING.SUBSCRIPTION.UPDATED'],
-                    ['name' => 'BILLING.SUBSCRIPTION.EXPIRED'],
-                    ['name' => 'CHECKOUT.ORDER.APPROVED'],
-                ],
+                'event_types' => array_map(static function ($name) {
+                    return ['name' => $name];
+                }, self::WEBHOOK_EVENTS),
             ]),
         ]);
 
@@ -454,6 +472,24 @@ class PayPalGateway extends AbstractGateway {
             'message'    => __('WebHook created successfully!', 'wpdm-premium-packages'),
             'webhook_id' => $data->id ?? '',
         ]);
+    }
+
+    /**
+     * Events this plugin handles that the stored webhook was not created with
+     * (webhooks made before capture events were added).
+     *
+     * @return string[]
+     */
+    private function webhookMissingEvents(): array {
+        $stored = json_decode((string) get_option('wpdmpp_paypal_webhook', ''), true);
+        $have   = [];
+        foreach ((array) ($stored['event_types'] ?? []) as $event) {
+            if (is_array($event) && !empty($event['name'])) {
+                $have[] = (string) $event['name'];
+            }
+        }
+
+        return array_values(array_diff(self::WEBHOOK_EVENTS, $have));
     }
 
     /**
@@ -603,57 +639,68 @@ class PayPalGateway extends AbstractGateway {
     public function processPayment(array $orderData): array {
         // For PayPal, we use Smart Buttons which handle payment on the client side
         // This method is called after PayPal confirms the payment
-        $orderId = $orderData['order_id'] ?? null;
-        $paypalOrderId = $orderData['paypal_order_id'] ?? null;
+        $orderId = (string) ($orderData['order_id'] ?? '');
+        $paypalOrderId = (string) ($orderData['paypal_order_id'] ?? '');
 
-        if (!$orderId || !$paypalOrderId) {
+        if ($orderId === '' || $paypalOrderId === '') {
             return $this->errorResponse(__('Missing order information.', 'wpdm-premium-packages'));
         }
 
-        try {
-            $capture = $this->captureOrder($paypalOrderId);
+        // Only the PayPal order raised for this order may pay it
+        $orderService = OrderService::instance();
+        $order = $orderService->getOrder($orderId);
+        if (!$order || (string) $order->getMeta('paypal_order_id') !== $paypalOrderId) {
+            return $this->errorResponse(__('Invalid PayPal order.', 'wpdm-premium-packages'));
+        }
 
-            if ($capture['status'] !== 'COMPLETED') {
-                return $this->errorResponse(__('Payment was not completed.', 'wpdm-premium-packages'));
-            }
+        // Paying an existing order (renewal, pay now) passes no billing;
+        // keep what the order already holds rather than blanking it.
+        $billingInfo = $orderData['billing'] ?? [];
+        if (!empty($billingInfo)) {
+            $orderService->updateOrder(['billing_info' => maybe_serialize($billingInfo)], $orderId);
+        }
 
-            // Complete the order
-            $orderService = OrderService::instance();
-            $billingInfo = $orderData['billing'] ?? [];
-            $update = [
-                'payment_method' => 'PayPal',
-                'trans_id' => $capture['id'],
-            ];
-            // Paying an existing order (renewal, pay now) passes no billing;
-            // keep what the order already holds rather than blanking it.
-            if (!empty($billingInfo)) {
-                $update['billing_info'] = maybe_serialize($billingInfo);
-            }
-            $orderService->updateOrder($update, $orderId);
+        $settled = $this->captureForOrder($orderId, $paypalOrderId);
+        $data = [
+            'order_id' => $orderId,
+            'redirect_url' => wpdm_user_dashboard_url(["udb_page" => "purchases/order/{$orderId}/"]),
+        ];
 
-            $orderService->completeOrder($orderId, true, 'PayPal');
-
-            // Let the guest who placed the order see it
-            GuestOrderAccess::grant($orderId, (string) ($billingInfo['order_email'] ?? ''));
-
-            // Clear cart
-            if (function_exists('wpdmpp_empty_cart')) {
-                wpdmpp_empty_cart();
-            }
-
+        if ($settled['result'] === 'completed') {
             do_action('wpdmpp_payment_completed', $orderId);
+            return $this->successResponse(__('Payment completed successfully.', 'wpdm-premium-packages'), $data);
+        }
+        if ($settled['result'] === 'pending') {
+            return $this->successResponse(self::pendingMessage(), $data + ['payment_pending' => true]);
+        }
 
-            return $this->successResponse(
-                __('Payment completed successfully.', 'wpdm-premium-packages'),
-                [
-                    'order_id' => $orderId,
-                    'redirect_url' => wpdm_user_dashboard_url(["udb_page" => "purchases/order/{$orderId}/"]),
-                ]
-            );
+        return $this->errorResponse(self::settleErrorMessage($settled));
+    }
 
-        } catch (\Exception $e) {
-            $this->log('Payment processing failed', ['error' => $e->getMessage()], 'error');
-            return $this->errorResponse($e->getMessage());
+    /**
+     * What the buyer is told when PayPal holds the payment for clearing.
+     */
+    public static function pendingMessage(): string {
+        return __('PayPal has your payment but is still clearing it. Your order completes, and your downloads open, as soon as PayPal confirms it. Please do not pay again.', 'wpdm-premium-packages');
+    }
+
+    /**
+     * What the buyer is told when a capture did not complete the order.
+     *
+     * @param array $settled Result of captureForOrder().
+     */
+    public static function settleErrorMessage(array $settled): string {
+        switch ($settled['result'] ?? '') {
+            case 'declined':
+                return __('PayPal declined this payment. Please try again with another payment method.', 'wpdm-premium-packages');
+            case 'mismatch':
+                return __('The PayPal payment does not match this order. Please contact us before paying again.', 'wpdm-premium-packages');
+            case 'unconfirmed':
+                return __('We could not confirm your payment with PayPal. If PayPal shows it as paid, please do not pay again: your order updates once PayPal confirms it.', 'wpdm-premium-packages');
+            default:
+                return !empty($settled['message'])
+                    ? (string) $settled['message']
+                    : __('Payment could not be completed. Please try again.', 'wpdm-premium-packages');
         }
     }
 
@@ -683,6 +730,8 @@ class PayPalGateway extends AbstractGateway {
             'purchase_units' => [
                 [
                     'reference_id' => (string) $orderId,
+                    // Captures carry custom_id (not reference_id), so capture webhooks can find the order
+                    'custom_id' => (string) $orderId,
                     'description' => substr($description, 0, 127),
                     'amount' => [
                         'currency_code' => $currency,
@@ -805,6 +854,327 @@ class PayPalGateway extends AbstractGateway {
     }
 
     /**
+     * Capture an approved PayPal order and settle the local order from the result.
+     *
+     * When the capture call fails, PayPal may still have taken the money (the reply
+     * timed out, or a retry got ORDER_ALREADY_CAPTURED), so the order is read back
+     * from PayPal before the buyer is told anything.
+     *
+     * @param string $orderId       Local order ID.
+     * @param string $paypalOrderId PayPal order ID raised for that order.
+     *
+     * @return array{result: string, capture_id: string, capture_status: string, message?: string}
+     *         result: completed | pending | declined | mismatch | not_captured | unconfirmed
+     */
+    public function captureForOrder(string $orderId, string $paypalOrderId): array {
+        try {
+            $paypalOrder = $this->captureOrder($paypalOrderId);
+        } catch (\Exception $e) {
+            $this->log('PayPal capture call failed, reading the order back', [
+                'order_id'        => $orderId,
+                'paypal_order_id' => $paypalOrderId,
+                'error'           => $e->getMessage(),
+            ], 'error');
+
+            $paypalOrder = $this->getOrderDetails($paypalOrderId);
+            if (!is_array($paypalOrder) || ($paypalOrder['id'] ?? '') !== $paypalOrderId) {
+                return ['result' => 'unconfirmed', 'capture_id' => '', 'capture_status' => '', 'message' => $e->getMessage()];
+            }
+
+            $outcome = $this->settleOrder($orderId, $paypalOrder);
+            if ($outcome['result'] === 'not_captured') {
+                $outcome['message'] = $e->getMessage();
+            }
+            return $outcome;
+        }
+
+        return $this->settleOrder($orderId, $paypalOrder);
+    }
+
+    /**
+     * Settle a local order from a PayPal order body (a capture response, or the
+     * order read back from PayPal).
+     *
+     * The order-level status says nothing about the money: a COMPLETED order can
+     * hold a PENDING capture (an eCheck, a payment under review) or a DECLINED one.
+     * Only the capture's own status decides: COMPLETED completes the order, PENDING
+     * leaves it unpaid until PayPal settles it, anything else is refused.
+     *
+     * @param string $orderId     Local order ID.
+     * @param array  $paypalOrder PayPal order body.
+     *
+     * @return array{result: string, capture_id: string, capture_status: string}
+     */
+    public function settleOrder(string $orderId, array $paypalOrder): array {
+        $capture   = $paypalOrder['purchase_units'][0]['payments']['captures'][0] ?? null;
+        $capture   = is_array($capture) ? $capture : [];
+        $captureId = (string) ($capture['id'] ?? '');
+        $status    = strtoupper((string) ($capture['status'] ?? ''));
+        $outcome   = ['result' => 'not_captured', 'capture_id' => $captureId, 'capture_status' => $status];
+
+        $order = OrderService::instance()->getOrder($orderId);
+        if (!$order || $captureId === '') {
+            return $outcome;
+        }
+
+        if ($status !== 'COMPLETED' && $status !== 'PENDING') {
+            $this->orderLog($orderId, 'PayPal refused the payment', [
+                'capture_id'     => $captureId,
+                'capture_status' => $status,
+            ], 'warning');
+            $outcome['result'] = 'declined';
+            return $outcome;
+        }
+
+        if (!$this->captureCoversOrder($capture, $order)) {
+            $outcome['result'] = 'mismatch';
+            return $outcome;
+        }
+
+        if ($status === 'COMPLETED') {
+            $this->completeFromCapture($order, $captureId);
+            $outcome['result'] = 'completed';
+            return $outcome;
+        }
+
+        $this->holdForCapture($order, $captureId, (string) ($capture['status_details']['reason'] ?? ''));
+        $outcome['result'] = 'pending';
+        return $outcome;
+    }
+
+    /**
+     * Handle a PAYMENT.CAPTURE.* webhook event (signature already verified).
+     *
+     * COMPLETED completes the order a held capture was for. DECLINED / DENIED
+     * cancels the order that capture paid, which also takes back the downloads of
+     * an order completed before the capture cleared.
+     *
+     * @param array $payload Webhook payload.
+     * @return array
+     */
+    public function handleCaptureEvent(array $payload): array {
+        $eventType = (string) ($payload['event_type'] ?? '');
+        $capture   = is_array($payload['resource'] ?? null) ? $payload['resource'] : [];
+        $captureId = (string) ($capture['id'] ?? '');
+
+        if ($captureId === '') {
+            return $this->errorResponse('Missing capture ID');
+        }
+
+        $order = $this->findOrderForCapture($capture);
+        if (!$order) {
+            $this->log('Capture event for no known order', ['event_type' => $eventType, 'capture_id' => $captureId]);
+            return $this->successResponse('No matching order');
+        }
+
+        if ($eventType === 'PAYMENT.CAPTURE.COMPLETED') {
+            if (strtoupper((string) ($capture['status'] ?? 'COMPLETED')) !== 'COMPLETED') {
+                return $this->successResponse('Capture not completed');
+            }
+            // Anyone holding the public client ID can raise and pay a PayPal order
+            // that names any custom_id, so the amount must cover this order.
+            if (!$this->captureCoversOrder($capture, $order)) {
+                return $this->successResponse('Capture does not match the order');
+            }
+            $this->completeFromCapture($order, $captureId);
+            return $this->successResponse('Capture completed');
+        }
+
+        if (in_array($eventType, self::CAPTURE_REFUSED_EVENTS, true)) {
+            $this->refuseCapture($order, $captureId, $eventType);
+            return $this->successResponse('Capture refused');
+        }
+
+        return $this->successResponse('Event acknowledged');
+    }
+
+    /**
+     * The local order a capture belongs to: the custom_id it was raised with, or
+     * the order whose transaction ID is this capture.
+     *
+     * @param array $capture Capture resource.
+     * @return Order|null
+     */
+    private function findOrderForCapture(array $capture): ?Order {
+        $orderService = OrderService::instance();
+        $customId = sanitize_text_field((string) ($capture['custom_id'] ?? ''));
+        if ($customId !== '') {
+            $order = $orderService->getOrder($customId);
+            if ($order) {
+                return $order;
+            }
+        }
+
+        $captureId = sanitize_text_field((string) ($capture['id'] ?? ''));
+        return $captureId !== '' ? $orderService->getOrderByTransactionId($captureId) : null;
+    }
+
+    /**
+     * Whether a capture paid this order in full, in the order's currency.
+     *
+     * @param array $capture Capture resource.
+     * @param Order $order   Local order.
+     * @return bool
+     */
+    private function captureCoversOrder(array $capture, Order $order): bool {
+        $currency = $this->getOrderCurrency($order->getOrderId());
+        $paid     = (string) ($capture['amount']['value'] ?? '');
+        $paidIn   = strtoupper((string) ($capture['amount']['currency_code'] ?? ''));
+        $due      = $this->formatAmount((float) $order->getTotal(), $currency);
+
+        if ($paid === '' || $paidIn !== strtoupper($currency) || (float) $paid + 0.000001 < (float) $due) {
+            $this->orderLog($order->getOrderId(), 'PayPal capture does not match the order total; order left unchanged', [
+                'capture_id' => $capture['id'] ?? '',
+                'paid'       => $paid . ' ' . $paidIn,
+                'due'        => $due . ' ' . $currency,
+            ], 'error');
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Complete an order from a completed capture. Safe to run twice (the capture
+     * reply and its webhook both get here).
+     *
+     * @param Order  $order     Local order.
+     * @param string $captureId PayPal capture ID.
+     */
+    private function completeFromCapture(Order $order, string $captureId): void {
+        $orderId = $order->getOrderId();
+        $orderService = OrderService::instance();
+
+        if ($order->isCompleted()) {
+            if ($order->getTransactionId() !== $captureId) {
+                $this->orderLog($orderId, 'PayPal took a second payment for an order that is already paid; refund one', [
+                    'capture_id' => $captureId,
+                    'trans_id'   => $order->getTransactionId(),
+                ], 'warning');
+            }
+            return;
+        }
+
+        if (!$order->canBeCompleted()) {
+            $this->orderLog($orderId, 'PayPal completed a payment for an order that is not awaiting payment; check and refund', [
+                'capture_id'   => $captureId,
+                'order_status' => $order->getOrderStatus(),
+            ], 'warning');
+            return;
+        }
+
+        $orderService->updateOrder(['trans_id' => $captureId, 'payment_method' => 'PayPal'] + $this->pendingFlagUpdate($order, false), $orderId);
+        $orderService->completeOrder($orderId, true, 'PayPal');
+    }
+
+    /**
+     * Column update that sets or clears the order's pending-payment flag. Written to
+     * meta_data together with the status change: the repository's meta helpers
+     * rewrite the whole order, items included.
+     *
+     * @param Order $order Local order, as loaded.
+     * @param bool  $held  Whether PayPal holds a payment for it.
+     * @return array Empty when the flag is already as asked.
+     */
+    private function pendingFlagUpdate(Order $order, bool $held): array {
+        if ($order->hasPendingPayment() === $held) {
+            return [];
+        }
+
+        $meta = $order->getAllMeta();
+        if ($held) {
+            $meta[Order::META_PENDING_PAYMENT] = 'PayPal';
+        } else {
+            unset($meta[Order::META_PENDING_PAYMENT]);
+        }
+
+        return ['meta_data' => serialize($meta)];
+    }
+
+    /**
+     * Record a capture PayPal is holding: the order stays unpaid, with the capture
+     * as its transaction, until a PAYMENT.CAPTURE.* webhook settles it.
+     *
+     * @param Order  $order     Local order.
+     * @param string $captureId PayPal capture ID.
+     * @param string $reason    PayPal's status_details.reason (ECHECK, PENDING_REVIEW, ...).
+     */
+    private function holdForCapture(Order $order, string $captureId, string $reason): void {
+        if ($order->isCompleted()) {
+            return;
+        }
+
+        $orderId = $order->getOrderId();
+        $orderService = OrderService::instance();
+
+        $update = [
+            'trans_id'       => $captureId,
+            'payment_method' => 'PayPal',
+            'payment_status' => Order::PAYMENT_PENDING,
+        ];
+        // Out of Processing, so abandoned-order emails don't ask the buyer to pay again.
+        // An expired order keeps its status, so clearing it later still renews it.
+        if ($order->isProcessing()) {
+            $update['order_status'] = Order::STATUS_PENDING;
+        }
+        $orderService->updateOrder($update + $this->pendingFlagUpdate($order, true), $orderId);
+
+        $this->orderLog($orderId, 'PayPal is holding the payment; the order completes when PayPal clears it', [
+            'capture_id' => $captureId,
+            'reason'     => $reason,
+        ]);
+
+        // Let the guest who placed the order see it (downloads stay closed until it completes)
+        if (!is_user_logged_in()) {
+            GuestOrderAccess::grant($orderId, (string) $order->getBillingEmail());
+        }
+    }
+
+    /**
+     * Cancel the order a refused capture was meant to pay.
+     *
+     * Only the order whose transaction is this very capture is touched, so a
+     * refusal can never undo an order that another payment settled.
+     *
+     * @param Order  $order     Local order.
+     * @param string $captureId PayPal capture ID.
+     * @param string $eventType Webhook event type.
+     */
+    private function refuseCapture(Order $order, string $captureId, string $eventType): void {
+        $orderId = $order->getOrderId();
+
+        if ($order->getTransactionId() !== $captureId
+            || in_array($order->getOrderStatus(), [Order::STATUS_CANCELLED, Order::STATUS_REFUNDED], true)) {
+            return;
+        }
+
+        $update = ['payment_status' => Order::PAYMENT_CANCELLED] + $this->pendingFlagUpdate($order, false);
+        // An expired order whose renewal failed stays expired; anything else is cancelled
+        if ($order->getOrderStatus() !== Order::STATUS_EXPIRED) {
+            $update['order_status'] = Order::STATUS_CANCELLED;
+        }
+
+        OrderService::instance()->updateOrder($update, $orderId);
+
+        $reason = sprintf('PayPal refused the payment (%s, capture %s)', $eventType, $captureId);
+        $this->orderLog($orderId, $reason, ['previous_status' => $order->getOrderStatus()], 'warning');
+
+        if (isset($update['order_status'])) {
+            do_action('wpdmpp_order_cancelled', $orderId, $reason);
+        }
+    }
+
+    /**
+     * Write to the order's log (shown with the order) as well as the gateway log.
+     */
+    private function orderLog(string $orderId, string $message, array $context = [], string $level = 'info'): void {
+        $this->log($message, $context + ['order_id' => $orderId], $level);
+        if (class_exists('\WPDMPP\Libs\Logger')) {
+            \WPDMPP\Libs\Logger::order($orderId, 'PayPal: ' . $message, $context, $level);
+        }
+    }
+
+    /**
      * Handle webhook callback
      *
      * @return array
@@ -841,6 +1211,11 @@ class PayPalGateway extends AbstractGateway {
 
             case 'CHECKOUT.ORDER.APPROVED':
                 return $this->handleOrderApproved($payload);
+
+            case 'PAYMENT.CAPTURE.COMPLETED':
+            case 'PAYMENT.CAPTURE.DECLINED':
+            case 'PAYMENT.CAPTURE.DENIED':
+                return $this->handleCaptureEvent($payload);
 
             default:
                 $this->log('Unhandled webhook event', ['event_type' => $eventType]);
