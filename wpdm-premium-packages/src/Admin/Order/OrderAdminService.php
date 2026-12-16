@@ -242,6 +242,11 @@ class OrderAdminService
 
         $wpdb->update("{$wpdb->prefix}ahm_orders", $update_data, array('order_id' => $order_id));
 
+        // The admin has settled the order: a payment PayPal was holding no longer blocks paying or renewing it
+        if (!in_array($status, ['Pending', 'Processing'], true)) {
+            OrderService::instance()->clearPendingPayment($order_id);
+        }
+
         $siteurl = home_url("/");
         $order = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$wpdb->prefix}ahm_orders WHERE order_id = %s", $order_id));
         $user_info = get_userdata($order->uid);
@@ -291,6 +296,10 @@ class OrderAdminService
         global $wpdb;
         __::isAuthentic('wpdmppasyncrequest', WPDM_PRI_NONCE, WPDMPP_ADMIN_CAP);
         $wpdb->update("{$wpdb->prefix}ahm_orders", array('payment_status' => sanitize_text_field($_POST['status'])), array('order_id' => sanitize_text_field($_POST['order_id'])));
+
+        if (!in_array(sanitize_text_field($_POST['status']), ['Pending', 'Processing'], true)) {
+            OrderService::instance()->clearPendingPayment(sanitize_text_field($_POST['order_id']));
+        }
 
         do_action("wpdmpp_admin_payment_status_updated", wpdm_query_var('order_id', 'txt'), wpdm_query_var('status', 'txt'));
 

@@ -4,7 +4,7 @@ Donate link:
 Tags: ecommerce, digital downloads, sell digital products, shopping cart, wordpress store, digital store, online shop, payment gateway, paypal, license management
 Requires at least: 5.3
 Tested up to: 7.1
-Stable tag: 7.3.7
+Stable tag: 7.3.8
 
 Premium Packages is a free, full-featured WordPress eCommerce plugin to sell digital products easily and securely.
 
@@ -216,6 +216,18 @@ Yes, Premium Packages includes multiple invoice templates with customization opt
 8. License Management
 
 == Changelog ==
+
+= 7.3.8 - 2026.12.15 =
+* Security: Fixed an expired order renewing for free by replaying its last PayPal payment or webhook
+* Security: Fixed the PayPal webhook accepting a payment for a PayPal order the store never raised
+* Fixed a PayPal payment completing its order twice when the capture reply and webhook arrived together
+* Fixed an order staying blocked from payment or renewal after an admin completed or cancelled a held payment
+* Fixed a held or declined PayPal renewal removing the original sale from revenue reports
+* Fixed "Assign role on purchase" never granting its role, and webhook-completed orders skipping the customer role
+* Fixed a held PayPal payment that cleared days later wiping the buyer's current cart
+* Fixed webhook-completed PayPal payments not firing wpdmpp_payment_completed, so add-ons missed them
+* Fixed PayPal reporting success for a capture it refused (order already paid or cancelled)
+* Fixed queued abandoned-cart emails asking a buyer with a held PayPal payment to pay again
 
 = 7.3.7 - 2026.12.14 =
 * Fixed PayPal completing orders and opening downloads for payments PayPal was still clearing (eCheck, review) or had declined; held payments now complete or cancel by webhook

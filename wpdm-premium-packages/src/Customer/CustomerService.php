@@ -392,10 +392,14 @@ class CustomerService
             }
         }
 
-        // Then assign roles for completed orders
+        // Then assign roles for completed orders. The order repository returns each
+        // item as an array (product_id, customer_id, order_status), which this loop
+        // never matched, so no role was ever granted. Dynamic line items (membership
+        // plans and the like) are not catalog products.
         foreach ($items as $item) {
-            if (isset($item->order_status) && $item->order_status === 'Completed') {
-                $this->assignProductRole($item->pid, $item->cid ?? $userId);
+            $item = (array) $item;
+            if (($item['order_status'] ?? '') === 'Completed' && ($item['product_type'] ?? '') !== 'dynamic') {
+                $this->assignProductRole((int) ($item['product_id'] ?? 0), (int) ($item['customer_id'] ?? 0) ?: $userId);
             }
         }
 
@@ -413,13 +417,9 @@ class CustomerService
      */
     private function assignProductRole(int $productId, int $userId): bool
     {
-        if (class_exists('\\WPDMPP\\Product')) {
-            $product = new \WPDMPP\Product($productId);
-            $product->assignRole($userId);
-            return true;
-        }
-
-        return false;
+        // The legacy \WPDMPP\Product class this used is gone, so the role set under
+        // "Assign role on purchase" was never granted.
+        return \WPDMPP\Product\ProductService::getInstance()->assignCustomerRole($productId, $userId);
     }
 
     /**

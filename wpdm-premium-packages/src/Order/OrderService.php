@@ -378,9 +378,14 @@ class OrderService {
             GuestOrderAccess::grant($orderId, (string) $order->getBillingEmail());
         }
 
-        // Clear carts
-        if (function_exists('wpdmpp_clear_user_cart')) {
-            wpdmpp_clear_user_cart($order->getUserId());
+        // Clear carts. The buyer's saved cart only when this is the checkout that just
+        // happened: a held payment that clears days later, or an admin completing the
+        // order, must not wipe what the buyer has put in the cart since.
+        $buyerId = $order->getUserId();
+        $justBought = $order->isProcessing() && (time() - $order->getDate()) < DAY_IN_SECONDS;
+        if ($buyerId > 0 && function_exists('wpdmpp_clear_user_cart')
+            && (get_current_user_id() === $buyerId || $justBought)) {
+            wpdmpp_clear_user_cart($buyerId);
         }
         if (function_exists('wpdmpp_empty_cart')) {
             wpdmpp_empty_cart();
@@ -396,7 +401,7 @@ class OrderService {
             'payment_status' => Order::PAYMENT_COMPLETED,
             'expire_date' => $expireDate,
             'auto_renew' => (int) $autoRenew,
-        ];
+        ] + $this->pendingPaymentCleared($order);
 
         // Update date only if order was processing
         if ($order->isProcessing()) {
@@ -405,11 +410,11 @@ class OrderService {
 
         $this->repository->update($updateData, $orderId);
 
-        if (is_user_logged_in()) {
-            // Add user as customer
+        // The buyer, not whoever is signed in: a webhook completes the order with nobody signed in
+        if ($buyerId > 0) {
             $customerService = \WPDMPP\Customer\CustomerService::getInstance();
-            $customerService->addCustomer($order->getUserId());
-            $customerService->processActiveRoles($order->getUserId());
+            $customerService->addCustomer($buyerId);
+            $customerService->processActiveRoles($buyerId);
         }
 
         // Check if this is a renewal
@@ -527,7 +532,7 @@ class OrderService {
             'payment_status' => Order::PAYMENT_COMPLETED,
             'auto_renew' => 1,
             'expire_date' => $expireDate,
-        ], $order->getOrderId());
+        ] + $this->pendingPaymentCleared($order), $order->getOrderId());
 
         // Add renewal record
         // The subscription's own currency and rate, not the current request's: a
@@ -554,6 +559,36 @@ class OrderService {
     }
 
     /**
+     * Column update that drops the order's pending-payment flag, for any change that
+     * settles the order (completed, renewed, cancelled, or an admin's decision). Left
+     * in place, the flag would block paying or renewing the order for good.
+     *
+     * @param Order $order Order as loaded.
+     * @return array Empty when the order has no flag.
+     */
+    public function pendingPaymentCleared(Order $order): array {
+        if (!$order->hasPendingPayment()) {
+            return [];
+        }
+        $meta = $order->getAllMeta();
+        unset($meta[Order::META_PENDING_PAYMENT]);
+        return ['meta_data' => serialize($meta)];
+    }
+
+    /**
+     * Drop the order's pending-payment flag, if it has one.
+     *
+     * @param string $orderId Order ID.
+     */
+    public function clearPendingPayment(string $orderId): void {
+        $order = $this->repository->find($orderId);
+        $update = $order ? $this->pendingPaymentCleared($order) : [];
+        if ($update) {
+            $this->repository->update($update, $orderId);
+        }
+    }
+
+    /**
      * Cancel an order
      *
      * @param string $orderId Order ID
@@ -568,7 +603,7 @@ class OrderService {
 
         $this->repository->update([
             'order_status' => Order::STATUS_CANCELLED,
-        ], $orderId);
+        ] + $this->pendingPaymentCleared($order), $orderId);
 
         if (!empty($reason)) {
             $this->repository->addNote($orderId, "Order cancelled: {$reason}");

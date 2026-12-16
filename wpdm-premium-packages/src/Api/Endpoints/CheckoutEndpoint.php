@@ -829,7 +829,7 @@ class CheckoutEndpoint {
                 : RestApi::success($done + ['payment_pending' => true], PayPalGateway::pendingMessage());
         }
 
-        $codes = ['declined' => 402, 'mismatch' => 409, 'unconfirmed' => 502];
+        $codes = ['declined' => 402, 'mismatch' => 409, 'unconfirmed' => 502, 'second_payment' => 409, 'used' => 409, 'not_payable' => 409];
         return RestApi::error(
             PayPalGateway::settleErrorMessage($settled),
             $codes[$settled['result']] ?? 400,

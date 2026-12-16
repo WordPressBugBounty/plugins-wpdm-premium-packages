@@ -81,6 +81,12 @@ class PayPalGateway extends AbstractGateway {
     private const CAPTURE_REFUSED_EVENTS = ['PAYMENT.CAPTURE.DECLINED', 'PAYMENT.CAPTURE.DENIED'];
 
     /**
+     * Order meta listing the PayPal captures that have paid the order, so none of
+     * them (a replayed capture call, a re-sent webhook) can pay it again.
+     */
+    private const META_SETTLED_CAPTURES = 'paypal_settled_captures';
+
+    /**
      * Human-readable reason for the most recent PayPal API failure, surfaced to
      * the caller so checkout errors are actionable instead of generic.
      */
@@ -653,6 +659,22 @@ class PayPalGateway extends AbstractGateway {
             return $this->errorResponse(__('Invalid PayPal order.', 'wpdm-premium-packages'));
         }
 
+        $data = [
+            'order_id' => $orderId,
+            'redirect_url' => wpdm_user_dashboard_url(["udb_page" => "purchases/order/{$orderId}/"]),
+        ];
+
+        // Already settled (a repeated request): never take a second payment
+        if ($order->isCompleted()) {
+            return $this->successResponse(__('Payment completed successfully.', 'wpdm-premium-packages'), $data);
+        }
+        if ($order->hasPendingPayment()) {
+            return $this->successResponse(self::pendingMessage(), $data + ['payment_pending' => true]);
+        }
+        if (!$order->canBeCompleted()) {
+            return $this->errorResponse(self::settleErrorMessage(['result' => 'not_payable']));
+        }
+
         // Paying an existing order (renewal, pay now) passes no billing;
         // keep what the order already holds rather than blanking it.
         $billingInfo = $orderData['billing'] ?? [];
@@ -660,14 +682,10 @@ class PayPalGateway extends AbstractGateway {
             $orderService->updateOrder(['billing_info' => maybe_serialize($billingInfo)], $orderId);
         }
 
+        // wpdmpp_payment_completed fires where the order is completed, once per payment
         $settled = $this->captureForOrder($orderId, $paypalOrderId);
-        $data = [
-            'order_id' => $orderId,
-            'redirect_url' => wpdm_user_dashboard_url(["udb_page" => "purchases/order/{$orderId}/"]),
-        ];
 
         if ($settled['result'] === 'completed') {
-            do_action('wpdmpp_payment_completed', $orderId);
             return $this->successResponse(__('Payment completed successfully.', 'wpdm-premium-packages'), $data);
         }
         if ($settled['result'] === 'pending') {
@@ -697,6 +715,12 @@ class PayPalGateway extends AbstractGateway {
                 return __('The PayPal payment does not match this order. Please contact us before paying again.', 'wpdm-premium-packages');
             case 'unconfirmed':
                 return __('We could not confirm your payment with PayPal. If PayPal shows it as paid, please do not pay again: your order updates once PayPal confirms it.', 'wpdm-premium-packages');
+            case 'second_payment':
+                return __('This order was already paid. If PayPal charged you again, please contact us for a refund.', 'wpdm-premium-packages');
+            case 'used':
+                return __('This PayPal payment has already been applied to your order. Please start a new payment.', 'wpdm-premium-packages');
+            case 'not_payable':
+                return __('This order is not awaiting payment. If PayPal charged you, please contact us for a refund.', 'wpdm-premium-packages');
             default:
                 return !empty($settled['message'])
                     ? (string) $settled['message']
@@ -864,7 +888,8 @@ class PayPalGateway extends AbstractGateway {
      * @param string $paypalOrderId PayPal order ID raised for that order.
      *
      * @return array{result: string, capture_id: string, capture_status: string, message?: string}
-     *         result: completed | pending | declined | mismatch | not_captured | unconfirmed
+     *         result: completed | pending | declined | mismatch | not_captured | unconfirmed |
+     *                 second_payment | used | not_payable
      */
     public function captureForOrder(string $orderId, string $paypalOrderId): array {
         try {
@@ -932,13 +957,13 @@ class PayPalGateway extends AbstractGateway {
         }
 
         if ($status === 'COMPLETED') {
-            $this->completeFromCapture($order, $captureId);
-            $outcome['result'] = 'completed';
+            $done = $this->completeFromCapture($orderId, $capture);
+            // This capture completing the order a moment ago (its webhook won the race) is success too
+            $outcome['result'] = $done === 'already' ? 'completed' : $done;
             return $outcome;
         }
 
-        $this->holdForCapture($order, $captureId, (string) ($capture['status_details']['reason'] ?? ''));
-        $outcome['result'] = 'pending';
+        $outcome['result'] = $this->holdForCapture($orderId, $capture, (string) ($capture['status_details']['reason'] ?? ''));
         return $outcome;
     }
 
@@ -971,17 +996,26 @@ class PayPalGateway extends AbstractGateway {
             if (strtoupper((string) ($capture['status'] ?? 'COMPLETED')) !== 'COMPLETED') {
                 return $this->successResponse('Capture not completed');
             }
-            // Anyone holding the public client ID can raise and pay a PayPal order
-            // that names any custom_id, so the amount must cover this order.
+            // Anyone holding the public client ID can raise and pay a PayPal order that
+            // names any custom_id. Only a capture of the PayPal order this store raised
+            // for the order may pay it, and it must cover the order.
+            $paypalOrderId = (string) ($capture['supplementary_data']['related_ids']['order_id'] ?? '');
+            if ($paypalOrderId === '' || $paypalOrderId !== (string) $order->getMeta('paypal_order_id')) {
+                $this->orderLog($order->getOrderId(), 'PayPal capture belongs to a PayPal order this store did not raise for the order; ignored', [
+                    'capture_id'      => $captureId,
+                    'paypal_order_id' => $paypalOrderId,
+                ], 'warning');
+                return $this->successResponse('Capture is not for this order');
+            }
             if (!$this->captureCoversOrder($capture, $order)) {
                 return $this->successResponse('Capture does not match the order');
             }
-            $this->completeFromCapture($order, $captureId);
-            return $this->successResponse('Capture completed');
+            $done = $this->completeFromCapture($order->getOrderId(), $capture);
+            return $this->successResponse('Capture: ' . $done);
         }
 
         if (in_array($eventType, self::CAPTURE_REFUSED_EVENTS, true)) {
-            $this->refuseCapture($order, $captureId, $eventType);
+            $this->refuseCapture($order->getOrderId(), $captureId, $eventType);
             return $this->successResponse('Capture refused');
         }
 
@@ -1035,89 +1069,190 @@ class PayPalGateway extends AbstractGateway {
     }
 
     /**
-     * Complete an order from a completed capture. Safe to run twice (the capture
-     * reply and its webhook both get here).
+     * Whether a capture already paid for this order, so it must not pay for it again.
      *
-     * @param Order  $order     Local order.
-     * @param string $captureId PayPal capture ID.
+     * An expired order still holds the PayPal order of its last payment, and PayPal
+     * re-sends old capture events. Neither may renew it: only a capture made after
+     * the order expired can.
+     *
+     * @param Order $order   Local order, read under the order lock.
+     * @param array $capture Capture resource.
+     * @return bool
      */
-    private function completeFromCapture(Order $order, string $captureId): void {
-        $orderId = $order->getOrderId();
-        $orderService = OrderService::instance();
+    private function captureAlreadyUsed(Order $order, array $capture): bool {
+        $captureId = (string) ($capture['id'] ?? '');
+        $used = (array) $order->getMeta(self::META_SETTLED_CAPTURES, []);
+        if (in_array($captureId, $used, true)) {
+            return true;
+        }
 
-        if ($order->isCompleted()) {
-            if ($order->getTransactionId() !== $captureId) {
+        if ($order->getOrderStatus() !== Order::STATUS_EXPIRED) {
+            return false;
+        }
+
+        if ($order->getTransactionId() === $captureId) {
+            return true;
+        }
+
+        global $wpdb;
+        $renewed = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM {$wpdb->prefix}ahm_order_renews WHERE order_id = %s AND subscription_id = %s",
+            $order->getOrderId(),
+            $captureId
+        ));
+        if ($renewed > 0) {
+            return true;
+        }
+
+        $expiredAt = $order->getExpireDate();
+        $madeAt = !empty($capture['create_time']) ? strtotime((string) $capture['create_time']) : false;
+        return $expiredAt > 0 && $expiredAt <= time() && $madeAt !== false && $madeAt < $expiredAt;
+    }
+
+    /**
+     * Complete an order from a completed capture, under the order lock.
+     *
+     * @param string $orderId Local order ID.
+     * @param array  $capture Capture resource.
+     * @return string completed: this call completed the order |
+     *                already: this capture had already completed it |
+     *                second_payment: the order was paid by another capture |
+     *                used: this capture already paid an earlier period |
+     *                not_payable: the order is not awaiting payment
+     */
+    private function completeFromCapture(string $orderId, array $capture): string {
+        $captureId = (string) ($capture['id'] ?? '');
+        $lock = $this->lockOrder($orderId);
+
+        try {
+            $orderService = OrderService::instance();
+            $order = $orderService->getOrder($orderId);
+            if (!$order) {
+                return 'not_payable';
+            }
+
+            if ($order->isCompleted()) {
+                if ($order->getTransactionId() === $captureId) {
+                    return 'already';
+                }
                 $this->orderLog($orderId, 'PayPal took a second payment for an order that is already paid; refund one', [
                     'capture_id' => $captureId,
                     'trans_id'   => $order->getTransactionId(),
                 ], 'warning');
+                return 'second_payment';
             }
-            return;
+
+            if ($this->captureAlreadyUsed($order, $capture)) {
+                $this->orderLog($orderId, 'PayPal capture already paid for this order; not applied again', [
+                    'capture_id'   => $captureId,
+                    'order_status' => $order->getOrderStatus(),
+                ], 'warning');
+                return 'used';
+            }
+
+            if (!$order->canBeCompleted()) {
+                $this->orderLog($orderId, 'PayPal completed a payment for an order that is not awaiting payment; check and refund', [
+                    'capture_id'   => $captureId,
+                    'order_status' => $order->getOrderStatus(),
+                ], 'warning');
+                return 'not_payable';
+            }
+
+            $orderService->updateOrder([
+                'trans_id'       => $captureId,
+                'payment_method' => 'PayPal',
+                'meta_data'      => serialize($this->metaAfterCapture($order, $captureId, false, true)),
+            ], $orderId);
+            $orderService->completeOrder($orderId, true, 'PayPal');
+        } finally {
+            $this->unlockOrder($lock);
         }
 
-        if (!$order->canBeCompleted()) {
-            $this->orderLog($orderId, 'PayPal completed a payment for an order that is not awaiting payment; check and refund', [
-                'capture_id'   => $captureId,
-                'order_status' => $order->getOrderStatus(),
-            ], 'warning');
-            return;
-        }
-
-        $orderService->updateOrder(['trans_id' => $captureId, 'payment_method' => 'PayPal'] + $this->pendingFlagUpdate($order, false), $orderId);
-        $orderService->completeOrder($orderId, true, 'PayPal');
+        // Once per payment, whichever request (capture reply or webhook) completed the order
+        do_action('wpdmpp_payment_completed', $orderId);
+        return 'completed';
     }
 
     /**
-     * Column update that sets or clears the order's pending-payment flag. Written to
-     * meta_data together with the status change: the repository's meta helpers
-     * rewrite the whole order, items included.
+     * The order's meta with its pending-payment flag set or cleared, and optionally
+     * this capture added to the ones that settled the order. Written to meta_data in
+     * the same update as the status change: the repository's meta helpers rewrite the
+     * whole order, items included.
      *
-     * @param Order $order Local order, as loaded.
-     * @param bool  $held  Whether PayPal holds a payment for it.
-     * @return array Empty when the flag is already as asked.
+     * @param Order  $order     Local order, as loaded.
+     * @param string $captureId PayPal capture ID.
+     * @param bool   $held      Whether PayPal holds this capture.
+     * @param bool   $settled   Record the capture as having paid the order.
+     * @return array
      */
-    private function pendingFlagUpdate(Order $order, bool $held): array {
-        if ($order->hasPendingPayment() === $held) {
-            return [];
-        }
-
+    private function metaAfterCapture(Order $order, string $captureId, bool $held, bool $settled): array {
         $meta = $order->getAllMeta();
         if ($held) {
-            $meta[Order::META_PENDING_PAYMENT] = 'PayPal';
+            $meta[Order::META_PENDING_PAYMENT] = $captureId;
         } else {
             unset($meta[Order::META_PENDING_PAYMENT]);
         }
-
-        return ['meta_data' => serialize($meta)];
+        if ($settled) {
+            $used = array_values(array_filter((array) ($meta[self::META_SETTLED_CAPTURES] ?? []), 'is_string'));
+            $used[] = $captureId;
+            $meta[self::META_SETTLED_CAPTURES] = array_slice(array_unique($used), -50);
+        }
+        return $meta;
     }
 
     /**
-     * Record a capture PayPal is holding: the order stays unpaid, with the capture
-     * as its transaction, until a PAYMENT.CAPTURE.* webhook settles it.
+     * Record a capture PayPal is holding, under the order lock: the order stays unpaid
+     * until a PAYMENT.CAPTURE.* webhook settles it.
      *
-     * @param Order  $order     Local order.
-     * @param string $captureId PayPal capture ID.
-     * @param string $reason    PayPal's status_details.reason (ECHECK, PENDING_REVIEW, ...).
+     * @param string $orderId Local order ID.
+     * @param array  $capture Capture resource.
+     * @param string $reason  PayPal's status_details.reason (ECHECK, PENDING_REVIEW, ...).
+     * @return string pending | completed (already paid) | used | not_payable
      */
-    private function holdForCapture(Order $order, string $captureId, string $reason): void {
-        if ($order->isCompleted()) {
-            return;
+    private function holdForCapture(string $orderId, array $capture, string $reason): string {
+        $captureId = (string) ($capture['id'] ?? '');
+        $lock = $this->lockOrder($orderId);
+
+        try {
+            $orderService = OrderService::instance();
+            $order = $orderService->getOrder($orderId);
+            if (!$order) {
+                return 'not_payable';
+            }
+            // Its webhook may have cleared the capture while this reply was on its way
+            if ($order->isCompleted()) {
+                return $order->getTransactionId() === $captureId ? 'completed' : 'second_payment';
+            }
+            if ($this->captureAlreadyUsed($order, $capture)) {
+                return 'used';
+            }
+            if (!$order->canBeCompleted()) {
+                return 'not_payable';
+            }
+
+            $update = ['meta_data' => serialize($this->metaAfterCapture($order, $captureId, true, false))];
+            // A first payment: the order waits on this capture. An expired order being
+            // renewed keeps its statuses and transaction, so the sale it already made
+            // still counts in reports and a refused renewal leaves it as it was.
+            if ($order->getOrderStatus() !== Order::STATUS_EXPIRED) {
+                $update += [
+                    'trans_id'       => $captureId,
+                    'payment_method' => 'PayPal',
+                    'payment_status' => Order::PAYMENT_PENDING,
+                ];
+                if ($order->isProcessing()) {
+                    $update['order_status'] = Order::STATUS_PENDING;
+                }
+            }
+            $orderService->updateOrder($update, $orderId);
+        } finally {
+            $this->unlockOrder($lock);
         }
 
-        $orderId = $order->getOrderId();
-        $orderService = OrderService::instance();
-
-        $update = [
-            'trans_id'       => $captureId,
-            'payment_method' => 'PayPal',
-            'payment_status' => Order::PAYMENT_PENDING,
-        ];
-        // Out of Processing, so abandoned-order emails don't ask the buyer to pay again.
-        // An expired order keeps its status, so clearing it later still renews it.
-        if ($order->isProcessing()) {
-            $update['order_status'] = Order::STATUS_PENDING;
+        // Abandoned-order emails already queued would ask the buyer to pay again
+        if (class_exists('\WPDMPP\Order\AbandonedOrderService')) {
+            \WPDMPP\Order\AbandonedOrderService::instance()->cancelPendingEmails($orderId);
         }
-        $orderService->updateOrder($update + $this->pendingFlagUpdate($order, true), $orderId);
 
         $this->orderLog($orderId, 'PayPal is holding the payment; the order completes when PayPal clears it', [
             'capture_id' => $captureId,
@@ -1128,40 +1263,78 @@ class PayPalGateway extends AbstractGateway {
         if (!is_user_logged_in()) {
             GuestOrderAccess::grant($orderId, (string) $order->getBillingEmail());
         }
+
+        return 'pending';
     }
 
     /**
-     * Cancel the order a refused capture was meant to pay.
+     * Undo what a refused capture was meant to pay, under the order lock.
      *
-     * Only the order whose transaction is this very capture is touched, so a
-     * refusal can never undo an order that another payment settled.
+     * Only the order this very capture paid or is holding is touched, so a refusal
+     * can never undo an order that another payment settled. A first payment is
+     * cancelled; an expired order whose renewal was refused stays as it was.
      *
-     * @param Order  $order     Local order.
+     * @param string $orderId   Local order ID.
      * @param string $captureId PayPal capture ID.
      * @param string $eventType Webhook event type.
      */
-    private function refuseCapture(Order $order, string $captureId, string $eventType): void {
-        $orderId = $order->getOrderId();
+    private function refuseCapture(string $orderId, string $captureId, string $eventType): void {
+        $lock = $this->lockOrder($orderId);
+        $cancelled = false;
 
-        if ($order->getTransactionId() !== $captureId
-            || in_array($order->getOrderStatus(), [Order::STATUS_CANCELLED, Order::STATUS_REFUNDED], true)) {
-            return;
+        try {
+            $order = OrderService::instance()->getOrder($orderId);
+            if (!$order) {
+                return;
+            }
+
+            $holding = (string) $order->getMeta(Order::META_PENDING_PAYMENT, '') === $captureId;
+            if (($order->getTransactionId() !== $captureId && !$holding)
+                || in_array($order->getOrderStatus(), [Order::STATUS_CANCELLED, Order::STATUS_REFUNDED], true)) {
+                return;
+            }
+
+            $update = ['meta_data' => serialize($this->metaAfterCapture($order, $captureId, false, false))];
+            if ($order->getOrderStatus() !== Order::STATUS_EXPIRED) {
+                $update['payment_status'] = Order::PAYMENT_CANCELLED;
+                $update['order_status'] = Order::STATUS_CANCELLED;
+                $cancelled = true;
+            }
+            OrderService::instance()->updateOrder($update, $orderId);
+
+            $reason = sprintf('PayPal refused the payment (%s, capture %s)', $eventType, $captureId);
+            $this->orderLog($orderId, $reason, ['previous_status' => $order->getOrderStatus()], 'warning');
+        } finally {
+            $this->unlockOrder($lock);
         }
 
-        $update = ['payment_status' => Order::PAYMENT_CANCELLED] + $this->pendingFlagUpdate($order, false);
-        // An expired order whose renewal failed stays expired; anything else is cancelled
-        if ($order->getOrderStatus() !== Order::STATUS_EXPIRED) {
-            $update['order_status'] = Order::STATUS_CANCELLED;
-        }
-
-        OrderService::instance()->updateOrder($update, $orderId);
-
-        $reason = sprintf('PayPal refused the payment (%s, capture %s)', $eventType, $captureId);
-        $this->orderLog($orderId, $reason, ['previous_status' => $order->getOrderStatus()], 'warning');
-
-        if (isset($update['order_status'])) {
+        if ($cancelled) {
             do_action('wpdmpp_order_cancelled', $orderId, $reason);
         }
+    }
+
+    /**
+     * Serialize work on one order across requests (the capture reply and its webhook
+     * can arrive together). Returns the lock name, or null if it could not be taken
+     * in time; the caller then goes ahead, re-reading the order as usual.
+     */
+    private function lockOrder(string $orderId): ?string {
+        global $wpdb;
+        $name = substr('wpdmpp_order_' . md5(DB_NAME . $wpdb->prefix . $orderId), 0, 64);
+        $got  = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $name, 15));
+        if ((int) $got !== 1) {
+            $this->log('Could not lock the order; going ahead', ['order_id' => $orderId], 'warning');
+            return null;
+        }
+        return $name;
+    }
+
+    private function unlockOrder(?string $name): void {
+        if ($name === null) {
+            return;
+        }
+        global $wpdb;
+        $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $name));
     }
 
     /**

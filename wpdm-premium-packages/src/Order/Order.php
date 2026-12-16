@@ -36,8 +36,9 @@ class Order implements \Countable, \IteratorAggregate {
     public const PAYMENT_CANCELLED = 'Cancelled';
 
     /**
-     * Order meta holding the gateway that took a payment it has not cleared yet
-     * (a PayPal eCheck, a payment under review). Empty or absent otherwise.
+     * Order meta set while a gateway holds a payment it has not cleared yet (a PayPal
+     * eCheck, a payment under review): the held capture's ID (older orders: the
+     * gateway name). Empty or absent otherwise.
      */
     public const META_PENDING_PAYMENT = 'pending_payment';
 
